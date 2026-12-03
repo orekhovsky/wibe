@@ -27,6 +27,8 @@ def load_method(
     quality_weight: float = 0.1,
     latent_scale_weight: float = 0.05,
     sign_temperature: float = 1.0,
+    pixel_norm: str = "linf",
+    reference_rmse: float | None = None,
 ) -> Callable[..., torch.Tensor]:
     from diffusers import DDIMScheduler
     from .vendor.pipeline import CustomDiffusionPipeline
@@ -68,6 +70,8 @@ def load_method(
         backward_uncond_prompt=prompt,
         precision="float32" if dtype == torch.float32 else "float16",
     )
+    if objective in ("spectral", "gaussian_shading"):
+        config.update(pixel_norm=pixel_norm, quality_scale=2 * (reference_rmse or eps))
     if objective == "spectral":
         from .spectral import SpectralAttack
 

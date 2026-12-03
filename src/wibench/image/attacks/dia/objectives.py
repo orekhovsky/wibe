@@ -55,3 +55,12 @@ def latent_scale_distance(
     ref_std = baseline.std(dims, correction=0).clamp_min(1e-6)
     mean_delta = (current.mean(dims) - baseline.mean(dims)) / ref_std
     return (mean_delta.square() + (std.log() - ref_std.log()).square()).mean()
+
+
+def image_l2(delta: torch.Tensor) -> torch.Tensor:
+    """One Euclidean norm per image, broadcasting over CHW."""
+    return torch.linalg.vector_norm(delta, dim=(-3, -2, -1), keepdim=True)
+
+
+def project_l2(delta: torch.Tensor, radius: float) -> torch.Tensor:
+    return delta * (radius / image_l2(delta).clamp_min(1e-12)).clamp(max=1)

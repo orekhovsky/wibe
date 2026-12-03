@@ -8,6 +8,7 @@ import torch
 
 from wibench.common.attacks import BaseAttack
 from wibench.pipeline_type import PipelineType
+from .objectives import project_l2
 
 
 class DIAAttack(BaseAttack):
@@ -60,12 +61,21 @@ class DIAAttack(BaseAttack):
         objective on the inverted latent.
         ``"gaussian_shading"`` uses a smooth random-sign objective on the
         inverted latent. Both random-target objectives require ``variant="pt"``.
+    pixel_norm : str
+        Pixel budget: "linf" (default) or "l2" for the two random-target objectives.
+    min_psnr_db : float
+        L2 mode: minimum PSNR relative to input RGB in [0,1], before PNG rounding.
+    step_fraction : float
+        L2 step length as a fraction of the per-image radius (default 0.1).
+    reference_rmse : float
+        Pixel scale in [0,1] for the quality penalty. Defaults to eps for Linf
+        and 0.05 for L2, matching the Gaussian Shading Linf preset.
     spectral_band_weights : tuple of float
         Weights of radial frequency bands [0, 1/8), [1/8, 1/4),
         [1/4, 1/2), and [1/2, sqrt(1/2)] in cycles per latent pixel.
         All latent channels participate; no watermark mask is required.
     quality_weight : float
-        Weight of mean squared pixel change normalized by eps squared
+        Weight of mean squared pixel change normalized by the squared reference RMSE
         for the random-target objectives. This is not a perceptual guarantee.
     latent_scale_weight : float
         Weight of per-channel mean and log-standard-deviation changes
@@ -101,8 +111,8 @@ class DIAAttack(BaseAttack):
         self,
         variant: str = "pt",
         model_id: str = "CompVis/stable-diffusion-v1-4",
-        eps: float = 0.025,
-        step_size: float = 1 / 510,
+        eps: float | None = None,
+        step_size: float | None = None,
         iterations: int = 20,
         num_inference_steps: int = 10,
         prompt: str = "",
@@ -117,6 +127,10 @@ class DIAAttack(BaseAttack):
         quality_weight: float = 0.1,
         latent_scale_weight: float = 0.05,
         sign_temperature: float = 1.0,
+        pixel_norm: str = "linf",
+        min_psnr_db: float | None = None,
+        step_fraction: float | None = None,
+        reference_rmse: float | None = None,
     ) -> None:
         super().__init__()
         if variant not in ("pt", "r"):
@@ -140,8 +154,31 @@ class DIAAttack(BaseAttack):
                             ("latent_scale_weight", latent_scale_weight)):
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
-        if not math.isfinite(eps) or not 0 <= eps <= 1:
-            raise ValueError("eps must be finite and in [0, 1]")
+        if pixel_norm == "l2":
+            if objective == "original" or eps is not None or step_size is not None:
+                raise ValueError("L2 requires a random-target objective and PSNR-based parameters")
+            if min_psnr_db is None or not math.isfinite(min_psnr_db) or min_psnr_db < 0:
+                raise ValueError("L2 requires a finite nonnegative min_psnr_db")
+            step_fraction = 0.1 if step_fraction is None else step_fraction
+            # The public input contract is one RGB image at 512 x 512.
+            eps = math.sqrt(3 * 512 * 512) * 10 ** (-min_psnr_db / 20)
+            step_size = step_fraction * eps
+            default_reference = 0.05
+        elif pixel_norm == "linf":
+            if min_psnr_db is not None or step_fraction is not None:
+                raise ValueError("min_psnr_db and step_fraction require pixel_norm=l2")
+            eps = 0.025 if eps is None else eps
+            step_size = 1 / 510 if step_size is None else step_size
+            if not math.isfinite(eps) or not 0 <= eps <= 1:
+                raise ValueError("eps must be finite and in [0, 1]")
+            default_reference = eps or 0.025
+        else:
+            raise ValueError("pixel_norm must be linf or l2")
+        if reference_rmse is None:
+            reference_rmse = default_reference
+        elif objective == "original" or not math.isfinite(reference_rmse) or reference_rmse <= 0:
+            raise ValueError("reference_rmse must be positive and requires a random-target objective")
+        self.pixel_norm = pixel_norm
         if not math.isfinite(step_size) or step_size <= 0:
             raise ValueError("step_size must be finite and positive")
         if not isinstance(iterations, int) or iterations < 1:
@@ -176,6 +213,8 @@ class DIAAttack(BaseAttack):
             num_inference_steps=num_inference_steps,
             prompt=prompt,
             objective=objective,
+            pixel_norm=pixel_norm,
+            reference_rmse=reference_rmse,
             spectral_band_weights=tuple(spectral_band_weights),
             quality_weight=quality_weight,
             latent_scale_weight=latent_scale_weight,
@@ -239,7 +278,7 @@ class DIAAttack(BaseAttack):
                 for index in devices:
                     torch.cuda.default_generators[index].manual_seed(self.seed)
             source = (2 * original.unsqueeze(0) - 1).to(
-                self.device, self.dtype
+                self.device, torch.float32 if self.pixel_norm == "l2" else self.dtype
             )
             result = self._method(
                 source_latents=source, target_latents=source.clone()
@@ -248,6 +287,8 @@ class DIAAttack(BaseAttack):
         if result.shape != original.shape or not torch.isfinite(result).all():
             raise RuntimeError("DIA produced an invalid image")
         # Enforce the public budget in fp32 despite fp16 rounding.
+        if self.pixel_norm == "l2":
+            return (original + project_l2(result - original, self.eps)).clamp(0, 1)
         result = torch.maximum(
             torch.minimum(result, original + self.eps), original - self.eps
         )

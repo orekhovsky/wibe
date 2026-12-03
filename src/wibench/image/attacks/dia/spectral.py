@@ -10,7 +10,7 @@ import json
 import torch
 from tqdm import trange
 
-from .objectives import latent_scale_distance, spectral_distance
+from .objectives import image_l2, latent_scale_distance, project_l2, spectral_distance
 from .vendor.dia_pt import METHOD2 as ProcessTrajectory
 
 
@@ -54,10 +54,13 @@ class RandomTargetAttack(ProcessTrajectory):
     """
 
     def __init__(self, model, *, quality_weight: float,
-                 latent_scale_weight: float, **config) -> None:
+                 latent_scale_weight: float, pixel_norm: str = "linf",
+                 quality_scale: float | None = None, **config) -> None:
         super().__init__(model, **config)
         self.quality_weight = quality_weight
         self.latent_scale_weight = latent_scale_weight
+        self.pixel_norm = pixel_norm
+        self.quality_scale = self.eps if quality_scale is None else quality_scale
         self.history: list[dict] = []
 
     def _target_loss(self, target, reference):
@@ -102,7 +105,7 @@ class RandomTargetAttack(ProcessTrajectory):
         # The public budgets have been converted to [-1, 1] by backend.py.
         for iteration in trange(self.iters + 1, desc=self.objective_name):
             leaf = current.detach().requires_grad_(True)
-            quality = self.quality_weight * ((leaf - source) / self.eps).square().mean()
+            quality = self.quality_weight * ((leaf - source) / self.quality_scale).square().mean()
             if iteration < self.iters:
                 with torch.no_grad():
                     initial = self._encode(leaf)
@@ -133,14 +136,21 @@ class RandomTargetAttack(ProcessTrajectory):
                         **{self.loss_name: float(target_loss(terminal))},
                     scale=float(latent_scale_distance(terminal, reference)),
                     pixel_penalty=float(quality.detach()),
+                    l2_0_1=float(image_l2(current-source).item()/2),
                     linf_0_1=float((current-source).abs().max()/2),
                 ))
                 if iteration < self.iters:
-                    current = current - self.lr * grad.sign()
-                    current = torch.maximum(torch.minimum(current, source+self.eps), source-self.eps)
+                    if self.pixel_norm == "l2":
+                        direction = grad / image_l2(grad).clamp_min(1e-12)
+                        delta = current - source - self.lr * direction
+                        current = source + project_l2(delta, self.eps)
+                    else:
+                        current = current - self.lr * grad.sign()
+                        current = torch.maximum(torch.minimum(current, source+self.eps), source-self.eps)
                     current.clamp_(-1, 1)
         print(self.trace_name, json.dumps(dict(
             initial=self.history[0], final=self.history[-1], best_loss=best_score,
+            selected_l2_0_1=float(image_l2(best-source).item()/2),
             selected_linf_0_1=float((best-source).abs().max()/2),
         )), flush=True)
         return best
