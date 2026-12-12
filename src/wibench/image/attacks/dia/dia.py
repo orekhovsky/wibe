@@ -60,9 +60,13 @@ class DIAAttack(BaseAttack):
         ``"spectral"`` uses a project-specific random-target frequency
         objective on the inverted latent.
         ``"gaussian_shading"`` uses a smooth random-sign objective on the
-        inverted latent. Both random-target objectives require ``variant="pt"``.
+        inverted latent. ``"hybrid"`` combines the spectral and sign losses
+        using the same random target. All three require ``variant="pt"``.
+    alpha : float
+        Spectral weight for the hybrid objective in [0, 1] (default 0.5).
+        The sign loss has weight 1 - alpha.
     pixel_norm : str
-        Pixel budget: "linf" (default) or "l2" for the two random-target objectives.
+        Pixel budget: "linf" (default) or "l2" for the random-target objectives.
     min_psnr_db : float
         L2 mode: minimum PSNR relative to input RGB in [0,1], before PNG rounding.
     step_fraction : float
@@ -131,17 +135,18 @@ class DIAAttack(BaseAttack):
         min_psnr_db: float | None = None,
         step_fraction: float | None = None,
         reference_rmse: float | None = None,
+        alpha: float = 0.5,
     ) -> None:
         super().__init__()
         if variant not in ("pt", "r"):
             raise ValueError("variant must be 'pt' or 'r'")
-        if objective not in ("original", "spectral", "gaussian_shading"):
-            raise ValueError("objective must be 'original', 'spectral' or 'gaussian_shading'")
-        if objective == "spectral" and variant != "pt":
-            raise ValueError("The spectral objective requires variant='pt'")
-        if objective == "gaussian_shading":
-            if variant != "pt":
-                raise ValueError("The Gaussian Shading objective requires variant='pt'")
+        if objective not in ("original", "spectral", "gaussian_shading", "hybrid"):
+            raise ValueError("objective must be 'original', 'spectral', 'gaussian_shading' or 'hybrid'")
+        if objective != "original" and variant != "pt":
+            raise ValueError(f"The {objective} objective requires variant='pt'")
+        if objective == "hybrid" and not 0 <= alpha <= 1:
+            raise ValueError("alpha must be in [0, 1]")
+        if objective in ("gaussian_shading", "hybrid"):
             if not math.isfinite(sign_temperature) or sign_temperature <= 0:
                 raise ValueError("sign_temperature must be finite and positive")
         if (
@@ -219,6 +224,7 @@ class DIAAttack(BaseAttack):
             quality_weight=quality_weight,
             latent_scale_weight=latent_scale_weight,
             sign_temperature=sign_temperature,
+            alpha=alpha,
         )
 
     def __call__(self, image: torch.Tensor) -> torch.Tensor:

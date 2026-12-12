@@ -29,6 +29,7 @@ def load_method(
     sign_temperature: float = 1.0,
     pixel_norm: str = "linf",
     reference_rmse: float | None = None,
+    alpha: float = 0.5,
 ) -> Callable[..., torch.Tensor]:
     from diffusers import DDIMScheduler
     from .vendor.pipeline import CustomDiffusionPipeline
@@ -70,22 +71,23 @@ def load_method(
         backward_uncond_prompt=prompt,
         precision="float32" if dtype == torch.float32 else "float16",
     )
-    if objective in ("spectral", "gaussian_shading"):
-        config.update(pixel_norm=pixel_norm, quality_scale=2 * (reference_rmse or eps))
+    if objective in ("spectral", "gaussian_shading", "hybrid"):
+        config.update(pixel_norm=pixel_norm, quality_scale=2 * (reference_rmse or eps),
+                      quality_weight=quality_weight, latent_scale_weight=latent_scale_weight)
     if objective == "spectral":
         from .spectral import SpectralAttack
 
-        method = SpectralAttack(
-            pipe, band_weights=spectral_band_weights,
-            quality_weight=quality_weight,
-            latent_scale_weight=latent_scale_weight, **config
-        )
+        method = SpectralAttack(pipe, band_weights=spectral_band_weights, **config)
     elif objective == "gaussian_shading":
         from .gaussian_shading import GaussianShadingAttack
 
-        method = GaussianShadingAttack(
-            pipe, sign_temperature=sign_temperature, quality_weight=quality_weight,
-            latent_scale_weight=latent_scale_weight, **config
+        method = GaussianShadingAttack(pipe, sign_temperature=sign_temperature, **config)
+    elif objective == "hybrid":
+        from .hybrid import HybridAttack
+
+        method = HybridAttack(
+            pipe, alpha=alpha, band_weights=spectral_band_weights,
+            sign_temperature=sign_temperature, **config
         )
     else:
         method = (ProcessTrajectory if variant == "pt" else Reconstruction)(
